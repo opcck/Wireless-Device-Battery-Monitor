@@ -6019,12 +6019,7 @@ fn tool_info(owner: HWND, text: &mut [u16]) -> TTTOOLINFOW {
 }
 
 fn dbg_log(msg: &str) {
-    if std::env::var_os("BH_DEBUG").is_some() {
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("bh2.log")) {
-            let _ = writeln!(f, "{msg}");
-        }
-    }
+    batteryhub::util::debug_log(|| msg.to_string());
 }
 
 /// The right-click menu (strip and fallback icons): per-device warning levels, refresh options, exit.

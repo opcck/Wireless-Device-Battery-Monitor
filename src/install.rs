@@ -130,15 +130,19 @@ pub struct Log {
 
 impl Log {
     pub fn new(title: &str, sink: Option<LogSink>) -> Self {
-        let file = std::fs::File::create(Self::path()).ok();
+        let p = Self::path();
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let file = std::fs::File::create(p).ok();
         let log = Self { start: Instant::now(), file: std::sync::Mutex::new(file), sink };
         log.line(Level::Info, &format!("{title} - {}", std::env::args().collect::<Vec<_>>().join(" ")));
         log
     }
 
-    /// `%TEMP%\BatteryHub-Setup.log`
+    /// `<exe_dir>\logs\BatteryHub-Setup.log`
     pub fn path() -> PathBuf {
-        std::env::temp_dir().join("BatteryHub-Setup.log")
+        crate::portable::logs_dir().join("BatteryHub-Setup.log")
     }
 
     fn line(&self, level: Level, msg: &str) {
@@ -180,14 +184,21 @@ impl Log {
     }
 }
 
-// ---- registry ----------------------------------------------------------------------------------
+// ---- registry (HKCU app keys routed to portable config.ini) ------------------------------------
 
-pub struct Key(HKEY);
+enum KeyInner {
+    Reg(HKEY),
+    Portable(String),
+}
+
+pub struct Key(KeyInner);
 
 impl Drop for Key {
     fn drop(&mut self) {
-        unsafe {
-            let _ = RegCloseKey(self.0);
+        if let KeyInner::Reg(h) = self.0 {
+            unsafe {
+                let _ = RegCloseKey(h);
+            }
         }
     }
 }
@@ -197,26 +208,36 @@ pub fn hive_name(h: HKEY) -> &'static str {
 }
 
 pub fn open(hive: HKEY, path: &str, write: bool) -> Option<Key> {
+    if hive == HKCU && crate::portable::is_app_key(path) {
+        return crate::portable::key_exists(path).then(|| Key(KeyInner::Portable(path.to_string())));
+    }
     let mut k = HKEY::default();
     let sam = if write { KEY_READ | KEY_WRITE } else { KEY_READ };
     let r = unsafe { RegOpenKeyExW(hive, &HSTRING::from(path), None, sam, &mut k) };
-    (r == ERROR_SUCCESS).then_some(Key(k))
+    (r == ERROR_SUCCESS).then_some(Key(KeyInner::Reg(k)))
 }
 
 pub fn create(hive: HKEY, path: &str) -> Option<Key> {
+    if hive == HKCU && crate::portable::is_app_key(path) {
+        return crate::portable::ensure_key(path).then(|| Key(KeyInner::Portable(path.to_string())));
+    }
     let mut k = HKEY::default();
     let r = unsafe { RegCreateKeyExW(hive, &HSTRING::from(path), None, PCWSTR::null(), REG_OPTION_NON_VOLATILE, KEY_READ | KEY_WRITE, None, &mut k, None) };
-    (r == ERROR_SUCCESS).then_some(Key(k))
+    (r == ERROR_SUCCESS).then_some(Key(KeyInner::Reg(k)))
 }
 
 impl Key {
     /// Every value as (name, type, text form of the data). Buffers are sized from the key's
     /// longest name and value, so a large value (e.g. binary data) does not end the listing early.
     pub fn values(&self) -> Vec<(String, u32, String)> {
+        let h = match &self.0 {
+            KeyInner::Portable(p) => return crate::portable::values(p),
+            KeyInner::Reg(h) => *h,
+        };
         let mut out = Vec::new();
         let (mut max_name, mut max_data) = (0u32, 0u32);
         unsafe {
-            let _ = RegQueryInfoKeyW(self.0, None, None, None, None, None, None, None, Some(&mut max_name), Some(&mut max_data), None, None);
+            let _ = RegQueryInfoKeyW(h, None, None, None, None, None, None, None, Some(&mut max_name), Some(&mut max_data), None, None);
         }
         let mut name = vec![0u16; max_name as usize + 2];
         let mut data = vec![0u8; max_data as usize + 4];
@@ -226,7 +247,7 @@ impl Key {
             let mut ty = 0u32;
             let mut data_len = data.len() as u32;
             let r = unsafe {
-                RegEnumValueW(self.0, i, Some(PWSTR(name.as_mut_ptr())), &mut name_len, None, Some(&mut ty), Some(data.as_mut_ptr()), Some(&mut data_len))
+                RegEnumValueW(h, i, Some(PWSTR(name.as_mut_ptr())), &mut name_len, None, Some(&mut ty), Some(data.as_mut_ptr()), Some(&mut data_len))
             };
             if r == ERROR_MORE_DATA && name.len() < 1 << 16 {
                 // Changed since the size query: grow and read this index again.
@@ -253,36 +274,55 @@ impl Key {
     }
 
     pub fn set_string(&self, name: &str, value: &str) -> bool {
+        let h = match &self.0 {
+            KeyInner::Portable(p) => return crate::portable::set_string(p, name, value),
+            KeyInner::Reg(h) => *h,
+        };
         let w = crate::util::wide(value);
         let bytes = unsafe { std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2) };
-        unsafe { RegSetValueExW(self.0, &HSTRING::from(name), None, REG_SZ, Some(bytes)) == ERROR_SUCCESS }
+        unsafe { RegSetValueExW(h, &HSTRING::from(name), None, REG_SZ, Some(bytes)) == ERROR_SUCCESS }
     }
 
     pub fn set_dword(&self, name: &str, value: u32) -> bool {
-        unsafe { RegSetValueExW(self.0, &HSTRING::from(name), None, REG_DWORD, Some(&value.to_le_bytes())) == ERROR_SUCCESS }
+        let h = match &self.0 {
+            KeyInner::Portable(p) => return crate::portable::set_dword(p, name, value),
+            KeyInner::Reg(h) => *h,
+        };
+        unsafe { RegSetValueExW(h, &HSTRING::from(name), None, REG_DWORD, Some(&value.to_le_bytes())) == ERROR_SUCCESS }
     }
 
     pub fn delete_value(&self, name: &str) -> bool {
-        unsafe { RegDeleteValueW(self.0, &HSTRING::from(name)) == ERROR_SUCCESS }
+        let h = match &self.0 {
+            KeyInner::Portable(p) => return crate::portable::delete_value(p, name),
+            KeyInner::Reg(h) => *h,
+        };
+        unsafe { RegDeleteValueW(h, &HSTRING::from(name)) == ERROR_SUCCESS }
     }
 
     /// Copies a value from `src` to `name` here, keeping its registry type and raw bytes.
     pub fn copy_value(&self, src: &Key, from: &str, name: &str) -> bool {
-        unsafe {
-            let mut ty = REG_VALUE_TYPE(0);
-            let mut len = 0u32;
-            let q = RegQueryValueExW(src.0, &HSTRING::from(from), None, Some(&mut ty), None, Some(&mut len));
-            if q != ERROR_SUCCESS {
-                return false;
-            }
-            let mut data = vec![0u8; len as usize];
-            let q = RegQueryValueExW(src.0, &HSTRING::from(from), None, Some(&mut ty), Some(data.as_mut_ptr()), Some(&mut len));
-            q == ERROR_SUCCESS && RegSetValueExW(self.0, &HSTRING::from(name), None, ty, Some(&data[..len as usize])) == ERROR_SUCCESS
+        match (&self.0, &src.0) {
+            (KeyInner::Portable(dst_p), KeyInner::Portable(src_p)) => crate::portable::copy_value(src_p, from, dst_p, name),
+            (KeyInner::Reg(dst_h), KeyInner::Reg(src_h)) => unsafe {
+                let mut ty = REG_VALUE_TYPE(0);
+                let mut len = 0u32;
+                let q = RegQueryValueExW(*src_h, &HSTRING::from(from), None, Some(&mut ty), None, Some(&mut len));
+                if q != ERROR_SUCCESS {
+                    return false;
+                }
+                let mut data = vec![0u8; len as usize];
+                let q = RegQueryValueExW(*src_h, &HSTRING::from(from), None, Some(&mut ty), Some(data.as_mut_ptr()), Some(&mut len));
+                q == ERROR_SUCCESS && RegSetValueExW(*dst_h, &HSTRING::from(name), None, ty, Some(&data[..len as usize])) == ERROR_SUCCESS
+            },
+            _ => false,
         }
     }
 }
 
 pub fn delete_tree(hive: HKEY, path: &str) -> bool {
+    if hive == HKCU && crate::portable::is_app_key(path) {
+        return crate::portable::delete_tree(path);
+    }
     unsafe { RegDeleteTreeW(hive, &HSTRING::from(path)) == ERROR_SUCCESS }
 }
 
@@ -518,6 +558,9 @@ pub fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 /// Deletes a key only when it has no subkeys left (e.g. HKCU\Software\BatteryHub after both
 /// editions were removed). Returns whether it was deleted.
 pub fn delete_key_if_empty(hive: HKEY, path: &str) -> bool {
+    if hive == HKCU && crate::portable::is_app_key(path) {
+        return crate::portable::delete_key_if_empty(path);
+    }
     unsafe { RegDeleteKeyW(hive, &HSTRING::from(path)) == ERROR_SUCCESS }
 }
 

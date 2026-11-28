@@ -392,6 +392,7 @@ pub fn poll_hardware(ids: &[(u16, u16)]) -> Vec<DeviceStatus> {
     drivers::atk_serial::poll(&mut ctx);
     drivers::mchose::poll(&mut ctx);
     drivers::evision::poll(&mut ctx);
+    drivers::akko::poll(&mut ctx);
     drivers::darmoshark::poll(&mut ctx);
     drivers::darmoshark_m3pro::poll(&mut ctx);
     drivers::sonix::poll(&mut ctx);
@@ -578,6 +579,7 @@ fn poll_with(colls: Vec<HidColl>) -> Vec<DeviceStatus> {
     drivers::atk_serial::poll(&mut ctx);
     drivers::mchose::poll(&mut ctx);
     drivers::evision::poll(&mut ctx);
+    drivers::akko::poll(&mut ctx);
     drivers::darmoshark::poll(&mut ctx);
     drivers::darmoshark_m3pro::poll(&mut ctx);
     drivers::sonix::poll(&mut ctx);

@@ -40,7 +40,7 @@ fn desktop_dir() -> std::path::PathBuf {
             return s.into();
         }
     }
-    std::env::temp_dir()
+    crate::portable::logs_dir()
 }
 
 /// Builds the report text (no UI).

@@ -99,7 +99,9 @@ pub fn debug_on() -> bool {
 pub fn debug_log(msg: impl FnOnce() -> String) {
     if std::env::var_os("BH_DEBUG").is_some() {
         use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("bh2.log")) {
+        let dir = crate::portable::logs_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("bh2.log")) {
             let _ = writeln!(f, "{}", msg());
         }
     }
@@ -115,9 +117,12 @@ pub fn fnv1a(s: &str) -> u32 {
     h
 }
 
-// ---- registry (HKCU) ---------------------------------------------------------------------------
+// ---- registry (HKCU; app keys routed to portable config.ini) -----------------------------------
 
 pub fn reg_get_string(subkey: &str, value: &str) -> Option<String> {
+    if crate::portable::is_app_key(subkey) {
+        return crate::portable::get_string(subkey, value);
+    }
     let mut buf = vec![0u16; 1024];
     let mut size = (buf.len() * 2) as u32;
     let r = unsafe {
@@ -127,6 +132,9 @@ pub fn reg_get_string(subkey: &str, value: &str) -> Option<String> {
 }
 
 pub fn reg_get_dword(subkey: &str, value: &str) -> Option<u32> {
+    if crate::portable::is_app_key(subkey) {
+        return crate::portable::get_dword(subkey, value);
+    }
     let mut v: u32 = 0;
     let mut size = 4u32;
     let r = unsafe {
@@ -144,6 +152,9 @@ pub fn reg_get_dword(subkey: &str, value: &str) -> Option<u32> {
 }
 
 pub fn reg_get_binary(subkey: &str, value: &str) -> Option<Vec<u8>> {
+    if crate::portable::is_app_key(subkey) {
+        return crate::portable::get_binary(subkey, value);
+    }
     let (k, v) = (HSTRING::from(subkey), HSTRING::from(value));
     let mut size = 0u32;
     unsafe {
@@ -158,6 +169,9 @@ pub fn reg_get_binary(subkey: &str, value: &str) -> Option<Vec<u8>> {
 }
 
 pub fn reg_set_binary(subkey: &str, value: &str, data: &[u8]) -> bool {
+    if crate::portable::is_app_key(subkey) {
+        return crate::portable::set_binary(subkey, value, data);
+    }
     unsafe {
         RegSetKeyValueW(
             HKEY_CURRENT_USER,
@@ -172,6 +186,9 @@ pub fn reg_set_binary(subkey: &str, value: &str, data: &[u8]) -> bool {
 }
 
 pub fn reg_set_string(subkey: &str, value: &str, data: &str) -> bool {
+    if crate::portable::is_app_key(subkey) {
+        return crate::portable::set_string(subkey, value, data);
+    }
     let w = wide(data);
     unsafe {
         RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(subkey), &HSTRING::from(value), REG_SZ.0, Some(w.as_ptr().cast()), (w.len() * 2) as u32).is_ok()
@@ -179,6 +196,9 @@ pub fn reg_set_string(subkey: &str, value: &str, data: &str) -> bool {
 }
 
 pub fn reg_delete_value(subkey: &str, value: &str) -> bool {
+    if crate::portable::is_app_key(subkey) {
+        return crate::portable::delete_value(subkey, value);
+    }
     unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(subkey), &HSTRING::from(value)).is_ok() }
 }
 
@@ -186,11 +206,9 @@ pub fn pcwstr(w: &[u16]) -> PCWSTR {
     PCWSTR(w.as_ptr())
 }
 
-/// `%LOCALAPPDATA%\BatteryHub\<edition>`: data the program keeps (battery history). Separate from
-/// the program folder, so it survives an update and the uninstaller asks before removing it.
-pub fn data_dir(edition: &str) -> std::path::PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    base.join("BatteryHub").join(edition)
+/// `<exe_dir>\data`: portable data directory (battery history and configuration).
+pub fn data_dir(_edition: &str) -> std::path::PathBuf {
+    crate::portable::data_dir()
 }
 
 /// Moves `from` over `to` in one step (MoveFileEx, REPLACE_EXISTING | WRITE_THROUGH): `to` is

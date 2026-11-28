@@ -100,10 +100,9 @@ pub fn parse(src: &str) -> Language {
     l
 }
 
-/// `%LOCALAPPDATA%\BatteryHub\Languages`: the user's own language files.
+/// `<exe_dir>\Languages`: the user's own language files.
 pub fn user_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    base.join("BatteryHub").join("Languages")
+    crate::portable::languages_dir()
 }
 
 fn user_files(dir: &Path) -> Vec<Language> {
